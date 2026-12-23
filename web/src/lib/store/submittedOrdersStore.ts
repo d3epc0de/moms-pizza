@@ -33,6 +33,9 @@ interface SubmittedOrdersStore {
   updateOrder: (id: string, updates: Partial<SubmittedOrder>) => void;
   removeOrder: (id: string) => void;
   syncFromRealtime: (order: SubmittedOrder) => void;
+  upsertFromRemote: (order: SubmittedOrder) => void;
+  deleteFromRemote: (id: string) => void;
+  hydrateOrders: (orders: SubmittedOrder[]) => void;
   getOrdersForToday: () => SubmittedOrder[];
   getOrdersForDateRange: (startDate: Date, endDate: Date) => SubmittedOrder[];
   toggleItemCompletion: (orderId: string, itemIndex: number) => void;
@@ -83,8 +86,15 @@ export const useSubmittedOrdersStore = create<SubmittedOrdersStore>()(
             () => supabase.from('pedidos').insert({
               id: order.id,
               order_number: order.orderNumber,
+              created_at: new Date(order.createdAt).toISOString(),
+              completed_at: order.completedAt ? new Date(order.completedAt).toISOString() : null,
               service_type: order.serviceType,
               payment_status: order.paymentStatus,
+              payment_method: order.paymentMethod ?? null,
+              amount_received: order.amountReceived ?? null,
+              change_given: order.changeGiven ?? null,
+              discount: order.discount ?? null,
+              discount_reason: order.discountReason ?? null,
               status: order.status,
               customer_info: order.customerInfo,
               total_amount: order.totalAmount,
@@ -92,7 +102,8 @@ export const useSubmittedOrdersStore = create<SubmittedOrdersStore>()(
               waiter_id: order.waiterId,
             }),
             `addOrder #${order.orderNumber}`
-          ).then(() => {
+          ).then((ok) => {
+            if (!ok || order.items.length === 0) return;
             const detalles = order.items.map(item => ({
               pedido_id: order.id,
               producto_id: item.productId,
@@ -147,11 +158,42 @@ export const useSubmittedOrdersStore = create<SubmittedOrdersStore>()(
           if (updates.discount !== undefined) payload.discount = updates.discount;
           if (updates.discountReason !== undefined) payload.discount_reason = updates.discountReason;
           if (updates.customerInfo !== undefined) payload.customer_info = updates.customerInfo;
-          if (Object.keys(payload).length > 0) {
+
+          const runHeaderUpdate = () => {
+            if (Object.keys(payload).length > 0) {
+              safeSupabaseOp(
+                () => supabase.from('pedidos').update(payload).eq('id', id),
+                `updateOrder ${id}`
+              );
+            }
+          };
+
+          // Replace order details BEFORE updating header so Realtime listeners fetch fresh items
+          if (updates.items !== undefined) {
+            const detalles = updates.items.map(item => ({
+              pedido_id: id,
+              producto_id: item.productId,
+              name: item.name,
+              quantity: item.quantity,
+              unit_price: item.basePrice,
+              modifiers: item.modifiers,
+              notes: item.notes || ''
+            }));
             safeSupabaseOp(
-              () => supabase.from('pedidos').update(payload).eq('id', id),
-              `updateOrder ${id}`
-            );
+              () => supabase.from('detalles_pedido').delete().eq('pedido_id', id),
+              `deleteOrderDetails ${id}`
+            ).then((ok) => {
+              if (ok && detalles.length > 0) {
+                safeSupabaseOp(
+                  () => supabase.from('detalles_pedido').insert(detalles),
+                  `insertOrderDetails ${id}`
+                ).then(() => runHeaderUpdate());
+              } else {
+                runHeaderUpdate();
+              }
+            });
+          } else {
+            runHeaderUpdate();
           }
         }
       },
@@ -170,10 +212,53 @@ export const useSubmittedOrdersStore = create<SubmittedOrdersStore>()(
         }
       },
 
-      syncFromRealtime: (order) => set((state) => {
-        const exists = state.orders.some(o => o.id === order.id);
-        if (exists) return state;
-        return { orders: [order, ...state.orders] };
+      syncFromRealtime: (order) => get().upsertFromRemote(order),
+
+      upsertFromRemote: (order) => set((state) => {
+        const existing = state.orders.find(o => o.id === order.id);
+        const keepLocalItems = existing && order.items.length === 0 && existing.items.length > 0 && (Date.now() - order.createdAt) < 15000;
+        const merged: SubmittedOrder = existing
+          ? {
+              ...order,
+              items: keepLocalItems ? existing.items : order.items,
+              completedItemIndexes: existing.completedItemIndexes,
+            }
+          : order;
+        const nextOrders = existing
+          ? state.orders.map(o => o.id === order.id ? merged : o)
+          : [merged, ...state.orders];
+        nextOrders.sort((a, b) => b.createdAt - a.createdAt);
+        return { orders: nextOrders };
+      }),
+
+      deleteFromRemote: (id) => set((state) => ({
+        orders: state.orders.filter(o => o.id !== id),
+      })),
+
+      hydrateOrders: (remoteOrders) => set((state) => {
+        const now = Date.now();
+        const remoteIds = new Set(remoteOrders.map(o => o.id));
+        const localById = new Map(state.orders.map(o => [o.id, o]));
+
+        const mergedRemote = remoteOrders.map(order => {
+          const existing = localById.get(order.id);
+          if (!existing) return order;
+          const keepLocalItems = order.items.length === 0 && existing.items.length > 0 && (now - order.createdAt) < 15000;
+          return {
+            ...order,
+            items: keepLocalItems ? existing.items : order.items,
+            completedItemIndexes: existing.completedItemIndexes,
+          };
+        });
+
+        // Keep very recent local orders (in case an insert is still in flight)
+        const pendingLocal = state.orders.filter(
+          o => !remoteIds.has(o.id) && (now - o.createdAt) < 10000
+        );
+
+        const combined = [...pendingLocal, ...mergedRemote];
+        combined.sort((a, b) => b.createdAt - a.createdAt);
+        return { orders: combined };
       }),
 
       getOrdersForToday: () => {

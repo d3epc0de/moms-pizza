@@ -20,6 +20,7 @@ interface ActiveOrdersStore {
   removeOrder: (id: string) => void;
   updateOrderItems: (id: string, newItems: CartItem[], newTotal: number) => void;
   updateCustomerInfo: (id: string, info: string) => void;
+  syncFromOrders: (orders: ActiveOrder[]) => void;
 }
 
 export const useActiveOrdersStore = create<ActiveOrdersStore>()(
@@ -33,7 +34,8 @@ export const useActiveOrdersStore = create<ActiveOrdersStore>()(
       })),
       updateCustomerInfo: (id, info) => set((state) => ({
         orders: state.orders.map(o => o.id === id ? { ...o, customerInfo: info } : o)
-      }))
+      })),
+      syncFromOrders: (orders) => set({ orders }),
     }),
     {
       name: 'pos-active-orders-storage',
