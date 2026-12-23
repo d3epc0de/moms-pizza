@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { X, CheckCircle2, Plus, Minus, MessageSquare } from "lucide-react";
-import { useMenuStore, Product, Modifier } from "@/lib/store/menuStore";
+import { useMenuStore, Product, Modifier, formatProductDisplayName } from "@/lib/store/menuStore";
 import { useCartStore } from "@/lib/store/cartStore";
 import { formatPrice } from "@/lib/utils";
 import { toast } from "sonner";
@@ -82,7 +82,7 @@ export default function ModifierModal({ product, onClose }: { product: Product, 
   const lineTotal = unitTotal * quantity;
 
   const confirmModifiersAndAdd = () => {
-    let finalName = product.name;
+    let finalName = formatProductDisplayName(product.name, product.categoryId);
     if (isJugoNatural) {
       finalName = `Jugo de ${jugoFlavor} (en ${jugoBase.toLowerCase()})`;
     } else if (isHit) {
@@ -92,7 +92,7 @@ export default function ModifierModal({ product, onClose }: { product: Product, 
     } else if (isHelado) {
       finalName = `${product.name} (Sabores: ${selectedFlavors.length > 0 ? selectedFlavors.join(', ') : 'Ninguno'})`;
     } else if (isPizzaMixta && selectedFlavors.length > 0) {
-      finalName = `${product.name} (${selectedFlavors.join(' / ')})`;
+      finalName = `${formatProductDisplayName(product.name, product.categoryId)} (${selectedFlavors.join(' / ')})`;
     }
 
     addToCart({
@@ -114,8 +114,8 @@ export default function ModifierModal({ product, onClose }: { product: Product, 
       <div className="glass-panel p-6 md:p-8 rounded-t-[2rem] md:rounded-[2rem] w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-2xl border border-slate-600/50 animate-in slide-in-from-bottom-4 md:zoom-in-95 duration-200">
         <div className="flex justify-between items-start mb-6">
           <div>
-            <h2 className="text-3xl font-bold text-white mb-1 flex items-center gap-3">
-              {product.emoji} {product.name}
+            <h2 className="text-2xl md:text-3xl font-bold text-white mb-1 flex items-center gap-3">
+              {product.emoji} {formatProductDisplayName(product.name, product.categoryId)}
             </h2>
             <p className="text-slate-400 font-medium">Personaliza la orden</p>
           </div>

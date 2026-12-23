@@ -72,8 +72,9 @@ function formatPair(left, right) {
   if (space >= 1) {
     return l + ' '.repeat(space) + r;
   }
-  const maxLeft = Math.max(4, LINE_WIDTH - r.length - 1);
-  return l.slice(0, maxLeft) + ' ' + r;
+  // Never truncate product names on 58mm paper: put full name on line 1 and right-aligned price on line 2
+  const pad = Math.max(0, LINE_WIDTH - r.length);
+  return `${l}\n${' '.repeat(pad)}${r}`;
 }
 
 function isPrinterDevice(device) {

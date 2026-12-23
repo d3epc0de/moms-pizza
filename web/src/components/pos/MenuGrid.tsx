@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useMenuStore, Product } from "@/lib/store/menuStore";
+import { useMenuStore, Product, formatProductDisplayName } from "@/lib/store/menuStore";
 import { useCartStore } from "@/lib/store/cartStore";
 import { toast } from "sonner";
 import { Utensils, Sandwich, Beef, Drumstick, Pizza, Coffee, IceCream, Search, X } from "lucide-react";
@@ -20,7 +20,9 @@ export default function MenuGrid({ onProductSelect, isMobile }: { onProductSelec
   const filteredProducts = products.filter(p => {
     if (!p.active) return false;
     if (search.trim()) {
-      return p.name.toLowerCase().includes(search.toLowerCase());
+      const q = search.toLowerCase();
+      const fullName = formatProductDisplayName(p.name, p.categoryId).toLowerCase();
+      return p.name.toLowerCase().includes(q) || fullName.includes(q);
     }
     return p.categoryId === activeCategory;
   });
@@ -28,17 +30,18 @@ export default function MenuGrid({ onProductSelect, isMobile }: { onProductSelec
   const handleDoubleClick = (product: Product, e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    const fullName = formatProductDisplayName(product.name, product.categoryId);
     addToCart({
       cartId: Math.random().toString(36).substring(7),
       productId: product.id,
-      name: product.name,
+      name: fullName,
       basePrice: product.price,
       quantity: 1,
       modifiers: [],
       notes: "",
       totalPrice: product.price
     });
-    toast.success("Agregado al carrito", { description: `1x ${product.name}` });
+    toast.success("Agregado al carrito", { description: `1x ${fullName}` });
   };
 
   if (isMobile) {
@@ -102,7 +105,9 @@ export default function MenuGrid({ onProductSelect, isMobile }: { onProductSelec
                   <div className="w-10 h-10 rounded-full bg-slate-900/50 flex items-center justify-center mb-2 text-xl border border-white/5">
                     {product.emoji}
                   </div>
-                  <h3 className="font-semibold text-xs mb-0.5 leading-tight">{product.name}</h3>
+                  <h3 className="font-semibold text-xs mb-0.5 leading-tight">
+                    {search.trim() ? formatProductDisplayName(product.name, product.categoryId) : product.name}
+                  </h3>
                   <p className="text-slate-300 font-medium text-xs">{formatPrice(product.price)}</p>
                 </button>
               ))
@@ -180,7 +185,9 @@ export default function MenuGrid({ onProductSelect, isMobile }: { onProductSelec
               <div className="w-16 h-16 rounded-full bg-slate-900/50 flex items-center justify-center mb-4 text-3xl shadow-inner border border-white/5 group-hover:scale-110 transition-transform">
                 {product.emoji}
               </div>
-              <h3 className="font-semibold text-lg mb-1">{product.name}</h3>
+              <h3 className="font-semibold text-lg mb-1">
+                {search.trim() ? formatProductDisplayName(product.name, product.categoryId) : product.name}
+              </h3>
               <p className="text-slate-300 font-medium">{formatPrice(product.price)}</p>
             </button>
           ))

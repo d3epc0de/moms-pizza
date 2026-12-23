@@ -25,6 +25,51 @@ export interface Modifier {
   type: string;
 }
 
+const CATEGORY_PREFIX_RULES: Record<string, { prefix: string; skipKeywords: string[] }> = {
+  c1: { prefix: "Hamburguesa", skipKeywords: ["hamburguesa"] },
+  c2: { prefix: "Salchipapa", skipKeywords: ["salchipapa"] },
+  c3: { prefix: "Sandwich", skipKeywords: ["sandwich", "sándwich"] },
+  c4: { prefix: "Picada", skipKeywords: ["picada", "mazorcada"] },
+  c7: { prefix: "Cerdo", skipKeywords: ["cerdo", "chuleta", "costilla", "panceta"] },
+  c8: { prefix: "Canasta patacón", skipKeywords: ["canasta", "patacon", "patacón"] },
+  c9: { prefix: "Pizza personal", skipKeywords: ["pizza"] },
+  c10: { prefix: "Pizza mediana", skipKeywords: ["pizza"] },
+  c11: { prefix: "Pizza grande", skipKeywords: ["pizza"] },
+};
+
+function lowerFirstExceptProper(text: string): string {
+  if (!text) return text;
+  // Preserve proper nouns or acronyms like "Mom's", "BBQ"
+  if (text.startsWith("Mom's") || text.startsWith("BBQ")) return text;
+  return text.charAt(0).toLowerCase() + text.slice(1);
+}
+
+/**
+ * Returns a clear, full product name including its category when needed
+ * (e.g. "Sencilla" in Hamburguesas -> "Hamburguesa sencilla").
+ */
+export function formatProductDisplayName(name: string, categoryId?: string): string {
+  const trimmed = (name || "").trim();
+  if (!trimmed || !categoryId) return trimmed;
+
+  const rule = CATEGORY_PREFIX_RULES[categoryId];
+  if (!rule) return trimmed;
+
+  const normalized = trimmed
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+
+  const alreadyClear = rule.skipKeywords.some((kw) => {
+    const normKw = kw.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    return normalized.includes(normKw);
+  });
+
+  if (alreadyClear) return trimmed;
+
+  return `${rule.prefix} ${lowerFirstExceptProper(trimmed)}`;
+}
+
 const INITIAL_CATEGORIES: Category[] = [
   { id: "c9", name: "Pizzas Personales", iconName: "Pizza" },
   { id: "c10", name: "Pizzas Medianas", iconName: "Pizza" },

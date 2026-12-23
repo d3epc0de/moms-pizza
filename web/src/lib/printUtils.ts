@@ -4,8 +4,15 @@ import { es } from "date-fns/locale";
 import { toast } from "sonner";
 import { CartItem } from "./store/cartStore";
 import { useBusinessStore } from "./store/businessStore";
+import { useMenuStore, formatProductDisplayName } from "./store/menuStore";
 import { useSyncStore } from "./store/syncStore";
 import { supabase, isMock } from "./supabase";
+
+function resolvePrintableItemName(item: CartItem): string {
+  const products = useMenuStore.getState().products;
+  const matched = products.find((p) => p.id === item.productId);
+  return formatProductDisplayName(item.name, matched?.categoryId);
+}
 
 export interface PrintOrder {
   orderNumber: number | string;
@@ -147,7 +154,7 @@ export function printKitchenTicket(order: PrintOrder) {
 
   const itemsHtml = order.items.map(item => `
     <div class="bold text-lg" style="margin-top: 10px; border-bottom: 1px solid #ddd; padding-bottom: 4px;">
-      ${item.quantity}x ${item.name}
+      ${item.quantity}x ${resolvePrintableItemName(item)}
     </div>
     ${item.modifiers.map(m => `
       <div class="modifier">- ${m.name}</div>
@@ -190,7 +197,7 @@ export function printKitchenTicket(order: PrintOrder) {
     order_date: formattedDate,
     business_name: businessConfig.businessName,
     items: order.items.map(item => ({
-      name: item.name,
+      name: resolvePrintableItemName(item),
       quantity: item.quantity,
       unit_price: item.basePrice || 0,
       modifiers: item.modifiers || [],
@@ -210,7 +217,7 @@ export function printCustomerReceipt(order: PrintOrder) {
 
   const itemsHtml = order.items.map(item => `
     <div class="item-row">
-      <div class="item-name">${item.quantity}x ${item.name}</div>
+      <div class="item-name">${item.quantity}x ${resolvePrintableItemName(item)}</div>
       <div class="item-price">${formatPrice(item.totalPrice)}</div>
     </div>
     ${item.modifiers.map(m => `
@@ -297,7 +304,7 @@ export function printCustomerReceipt(order: PrintOrder) {
     change_given: order.changeGiven,
     discount: order.discount,
     items: order.items.map(item => ({
-      name: item.name,
+      name: resolvePrintableItemName(item),
       quantity: item.quantity,
       unit_price: item.basePrice || 0,
       modifiers: item.modifiers || []
