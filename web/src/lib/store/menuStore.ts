@@ -186,6 +186,8 @@ const INITIAL_PRODUCTS: Product[] = [
   { id: "b7", categoryId: "c12", name: "Malteada", price: 10000, emoji: "🥤", color: "bg-blue-500/20", borderColor: "border-blue-500/30", active: true },
   { id: "b8", categoryId: "c12", name: "Michelada budweiser", price: 5000, emoji: "🍺", color: "bg-blue-500/20", borderColor: "border-blue-500/30", active: true },
   { id: "b9", categoryId: "c12", name: "Michelada poker", price: 6000, emoji: "🍺", color: "bg-blue-500/20", borderColor: "border-blue-500/30", active: true },
+  { id: "b10", categoryId: "c12", name: "Gaseosa personal", price: 3000, emoji: "🥤", color: "bg-blue-500/20", borderColor: "border-blue-500/30", active: true },
+  { id: "b11", categoryId: "c12", name: "Gaseosa 1.5 L", price: 5000, emoji: "🍾", color: "bg-blue-500/20", borderColor: "border-blue-500/30", active: true },
 
   // 13. HELADOS
   { id: "he1", categoryId: "c13", name: "Cono de helado", price: 4000, emoji: "🍦", color: "bg-pink-500/20", borderColor: "border-pink-500/30", active: true },
@@ -214,6 +216,10 @@ const INITIAL_MODIFIERS: Modifier[] = [
   { id: "hf2", name: "Mango", price: 0, type: "hit_flavor" },
   { id: "hf3", name: "Lulo", price: 0, type: "hit_flavor" },
   { id: "hf4", name: "Tropical", price: 0, type: "hit_flavor" },
+  { id: "gf1", name: "Coca-Cola", price: 0, type: "gaseosa_flavor" },
+  { id: "gf2", name: "Manzana", price: 0, type: "gaseosa_flavor" },
+  { id: "gf3", name: "Uva", price: 0, type: "gaseosa_flavor" },
+  { id: "gf4", name: "Pepsi", price: 0, type: "gaseosa_flavor" },
   { id: "pf1", name: "Hawaiana", price: 0, type: "pizza_flavor" },
   { id: "pf2", name: "Napolitana", price: 0, type: "pizza_flavor" },
   { id: "pf3", name: "Salami", price: 0, type: "pizza_flavor" },
@@ -281,6 +287,39 @@ export const useMenuStore = create<MenuStore>()(
     }),
     {
       name: 'pos-menu-store',
+      merge: (persistedState, currentState) => {
+        const persisted = (persistedState || {}) as Partial<MenuStore>;
+        const existingProducts = Array.isArray(persisted.products) ? persisted.products : currentState.products;
+        const existingModifiers = Array.isArray(persisted.modifiers) ? persisted.modifiers : currentState.modifiers;
+
+        // Ensure newly added default soda products & flavors appear even on devices with existing localStorage
+        const requiredProductIds = new Set(["b10", "b11"]);
+        const missingProducts = INITIAL_PRODUCTS.filter(
+          (p) =>
+            requiredProductIds.has(p.id) &&
+            !existingProducts.some(
+              (ep) => ep.id === p.id || ep.name.trim().toLowerCase() === p.name.trim().toLowerCase()
+            )
+        );
+
+        const requiredModIds = new Set(["gf1", "gf2", "gf3", "gf4"]);
+        const missingModifiers = INITIAL_MODIFIERS.filter(
+          (m) =>
+            requiredModIds.has(m.id) &&
+            !existingModifiers.some(
+              (em) =>
+                em.id === m.id ||
+                (em.type === m.type && em.name.trim().toLowerCase() === m.name.trim().toLowerCase())
+            )
+        );
+
+        return {
+          ...currentState,
+          ...persisted,
+          products: missingProducts.length > 0 ? [...existingProducts, ...missingProducts] : existingProducts,
+          modifiers: missingModifiers.length > 0 ? [...existingModifiers, ...missingModifiers] : existingModifiers,
+        };
+      },
     }
   )
 );

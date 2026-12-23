@@ -15,16 +15,19 @@ export default function ModifierModal({ product, onClose }: { product: Product, 
   const [notes, setNotes] = useState("");
   const [showNotes, setShowNotes] = useState(false);
 
-  // Juice specific state
+  // Juice & Soda specific state
   const isJugoNatural = product.name.toLowerCase().includes('jugo');
   const isHit = product.name.toLowerCase().includes('hit');
+  const isGaseosa = product.name.toLowerCase().includes('gaseosa');
   const isJugo = isJugoNatural || isHit;
   
   const naturalFlavors = Array.from(new Set(modifiers.filter(m => m.type === 'flavor').map(m => m.name)));
   const hitFlavors = Array.from(new Set(modifiers.filter(m => m.type === 'hit_flavor').map(m => m.name)));
-  const activeJuiceFlavors = isHit ? hitFlavors : naturalFlavors;
+  const storedGaseosaFlavors = Array.from(new Set(modifiers.filter(m => m.type === 'gaseosa_flavor').map(m => m.name)));
+  const gaseosaFlavors = storedGaseosaFlavors.length > 0 ? storedGaseosaFlavors : ["Coca-Cola", "Manzana", "Uva", "Pepsi"];
+  const activeJuiceFlavors = isHit ? hitFlavors : (isGaseosa ? gaseosaFlavors : naturalFlavors);
   
-  const [jugoFlavor, setJugoFlavor] = useState(activeJuiceFlavors.length > 0 ? activeJuiceFlavors[0] : "Mango");
+  const [jugoFlavor, setJugoFlavor] = useState(activeJuiceFlavors.length > 0 ? activeJuiceFlavors[0] : (isGaseosa ? "Coca-Cola" : "Mango"));
   const [jugoBase, setJugoBase] = useState(product.name.toLowerCase().includes('leche') ? "Leche" : "Agua");
 
   // Malteada & Helado & Pizza Mixta specific state
@@ -85,7 +88,7 @@ export default function ModifierModal({ product, onClose }: { product: Product, 
     let finalName = formatProductDisplayName(product.name, product.categoryId);
     if (isJugoNatural) {
       finalName = `Jugo de ${jugoFlavor} (en ${jugoBase.toLowerCase()})`;
-    } else if (isHit) {
+    } else if (isHit || isGaseosa) {
       finalName = `${product.name} (${jugoFlavor})`;
     } else if (isMalteada) {
       finalName = `Malteada de ${selectedFlavors[0] || 'Sabor'}`;
@@ -144,11 +147,13 @@ export default function ModifierModal({ product, onClose }: { product: Product, 
           </div>
         </div>
 
-        {/* Modifiers or Custom Juice Selection */}
-        {isJugo ? (
+        {/* Modifiers or Custom Juice / Soda Selection */}
+        {(isJugo || isGaseosa) ? (
           <div className="space-y-5 mb-6">
             <div>
-              <h3 className="text-white font-semibold mb-3">Sabor de {isHit ? 'Hit' : 'Jugo'}</h3>
+              <h3 className="text-white font-semibold mb-3">
+                Sabor de {isGaseosa ? 'Gaseosa' : (isHit ? 'Hit' : 'Jugo')}
+              </h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 mb-6">
                 {activeJuiceFlavors.length === 0 ? (
                   <div className="col-span-full text-slate-400 text-sm italic">No hay sabores disponibles</div>
