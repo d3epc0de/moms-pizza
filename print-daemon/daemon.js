@@ -20,6 +20,9 @@ const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const PRINTER_VID = process.env.PRINTER_VID;
 const PRINTER_PID = process.env.PRINTER_PID;
 const LINE_WIDTH = parseInt(process.env.PRINTER_WIDTH || '32', 10) || 32; // 32 chars = 58mm
+const PRINTER_FONT = (process.env.PRINTER_FONT || 'a').toLowerCase() === 'b' ? 'b' : 'a';
+const FEED_LINES = parseInt(process.env.PRINTER_FEED_LINES || '6', 10) || 6;
+const JOB_DELAY_MS = parseInt(process.env.PRINTER_JOB_DELAY_MS || '2500', 10) || 2500;
 
 const IFACE_CLASS_PRINTER = 0x07;
 
@@ -291,11 +294,12 @@ function renderJobToPrinter(printer, jobType, payload) {
   const waiterName = cleanText(safePayload.waiter_name || '');
   const orderDate = cleanText(safePayload.order_date || new Date().toLocaleString('es-CO'));
 
-  printer.font('a').align('ct').style('b');
+  // Reset printer state so size/bold/align never bleed from a previous ticket
+  printer.buffer.write('\x1b\x40');
+  printer.font(PRINTER_FONT).size(0, 0).align('ct').style('b');
 
   if (jobType === 'kitchen_ticket') {
     printer
-      .size(1, 1)
       .text('COMANDA COCINA')
       .text(`[ ${typeText} ]`)
       .style('normal')
@@ -327,8 +331,7 @@ function renderJobToPrinter(printer, jobType, payload) {
       .text(divider('-'))
       .align('ct')
       .style('normal')
-      .text('Fin de comanda')
-      .feed(2);
+      .text('Fin de comanda');
     return;
   }
 
@@ -344,7 +347,6 @@ function renderJobToPrinter(printer, jobType, payload) {
     const paymentMethod = cleanText(PAYMENT_METHOD_NAMES[paymentMethodRaw] || paymentMethodRaw);
 
     printer
-      .size(1, 1)
       .text(businessName.toUpperCase())
       .style('normal')
       .text(subtitle)
@@ -422,8 +424,7 @@ function renderJobToPrinter(printer, jobType, payload) {
       .align('ct')
       .style('b')
       .text(receiptFooter)
-      .style('normal')
-      .feed(2);
+      .style('normal');
     return;
   }
 
@@ -434,7 +435,8 @@ function buildEscPosBuffer(jobType, payload) {
   const dummyAdapter = { write() {}, close(cb) { cb && cb(); } };
   const printer = new escpos.Printer(dummyAdapter, { width: LINE_WIDTH });
   renderJobToPrinter(printer, jobType, payload);
-  printer.cut();
+  // Advance paper clearly past the tear bar + full cut command for printers with auto-cutter
+  printer.cut(false, FEED_LINES);
   return printer.buffer.flush();
 }
 
@@ -545,6 +547,11 @@ async function main() {
       } catch (err) {
         console.error(`[Error] Fallo impresion (Job ${job.id}):`, err.message);
         await updateJobStatus(job.id, 'failed', err.message);
+      }
+
+      // Pause briefly between consecutive tickets so manual tear-off / auto-cutter separates them cleanly
+      if (jobQueue.length > 0 && JOB_DELAY_MS > 0) {
+        await new Promise((resolve) => setTimeout(resolve, JOB_DELAY_MS));
       }
     }
 
