@@ -1,8 +1,14 @@
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { execFile } = require('child_process');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { createClient } = require('@supabase/supabase-js');
 const escpos = require('escpos');
 const { usb } = require('usb');
+
+const IS_WINDOWS = process.platform === 'win32';
+const WIN_USBPRINT_SCRIPT = path.join(__dirname, 'windows-usbprint.ps1');
 
 const ARGS = new Set(process.argv.slice(2));
 const LIST_USB_ONLY = ARGS.has('--list-usb');
@@ -85,12 +91,57 @@ function isPrinterDevice(device) {
   return false;
 }
 
+function runPowerShellUsbPrint(args) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WIN_USBPRINT_SCRIPT, ...args],
+      { windowsHide: true, timeout: 15000 },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error((stderr || stdout || err.message).trim()));
+          return;
+        }
+        resolve((stdout || '').trim());
+      }
+    );
+  });
+}
+
+async function listWindowsUsbPrintDevices() {
+  if (!IS_WINDOWS || !fs.existsSync(WIN_USBPRINT_SCRIPT)) return [];
+  try {
+    const out = await runPowerShellUsbPrint(['-Action', 'list']);
+    if (!out) return [];
+    const parsed = JSON.parse(out);
+    return Array.isArray(parsed) ? parsed : [parsed];
+  } catch {
+    return [];
+  }
+}
+
+async function writeViaWindowsUsbPrint(buffer) {
+  const tmpFile = path.join(os.tmpdir(), `moms-pizza-escpos-${Date.now()}-${Math.random().toString(16).slice(2)}.bin`);
+  fs.writeFileSync(tmpFile, buffer);
+  try {
+    const args = ['-Action', 'write', '-FilePath', tmpFile];
+    if (PRINTER_VID) args.push('-VendorId', PRINTER_VID);
+    if (PRINTER_PID) args.push('-ProductId', PRINTER_PID);
+    await runPowerShellUsbPrint(args);
+  } finally {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore temp cleanup error
+    }
+  }
+}
+
 async function listUsbDevices() {
   const devices = await usb.getDevices();
-  console.log(`\nDispositivos USB detectados: ${devices.length}`);
+  console.log(`\nDispositivos USB detectados (libusb/WebUSB): ${devices.length}`);
   if (devices.length === 0) {
-    console.log('  (Ninguno. Verifica cable USB, driver WinUSB/Zadig en Windows o permisos udev en Linux/Raspberry Pi.)');
-    return;
+    console.log('  (Ninguno. Verifica cable USB o permisos.)');
   }
   devices.forEach((d, idx) => {
     const printerTag = isPrinterDevice(d) ? ' [IMPRESORA]' : '';
@@ -102,6 +153,16 @@ async function listUsbDevices() {
     }
     console.log(`  ${idx + 1}. VID=${formatHex(d.vendorId)} PID=${formatHex(d.productId)} | ${name}${printerTag}`);
   });
+
+  if (IS_WINDOWS) {
+    const winPrinters = await listWindowsUsbPrintDevices();
+    console.log(`\nImpresoras Windows (usbprint.sys directo, sin Zadig): ${winPrinters.length}`);
+    winPrinters.forEach((p, idx) => {
+      const status = p.connected ? 'CONECTADA' : 'DESCONECTADA';
+      console.log(`  ${idx + 1}. VID=${p.vid} PID=${p.pid} | ${status}`);
+    });
+  }
+
   console.log('\nCopia PRINTER_VID y PRINTER_PID en print-daemon/.env si deseas fijar un dispositivo especifico.\n');
 }
 
@@ -369,28 +430,40 @@ function renderJobToPrinter(printer, jobType, payload) {
   throw new Error(`Tipo de trabajo no soportado: ${jobType}`);
 }
 
+function buildEscPosBuffer(jobType, payload) {
+  const dummyAdapter = { write() {}, close(cb) { cb && cb(); } };
+  const printer = new escpos.Printer(dummyAdapter, { width: LINE_WIDTH });
+  renderJobToPrinter(printer, jobType, payload);
+  printer.cut();
+  return printer.buffer.flush();
+}
+
 async function sendToUsbPrinter(jobType, payload) {
-  const device = await findPrinterDevice();
-  const adapter = new WebUSBPrinterAdapter(device);
-  await adapter.openAsync();
+  const buf = buildEscPosBuffer(jobType, payload);
 
-  const printer = new escpos.Printer(adapter, { width: LINE_WIDTH });
+  // Try direct WebUSB first (works natively on Linux/Raspberry Pi and on Windows with WinUSB/Zadig)
+  try {
+    const device = await findPrinterDevice();
+    const adapter = new WebUSBPrinterAdapter(device);
+    await adapter.openAsync();
 
-  await new Promise((resolve, reject) => {
-    try {
-      renderJobToPrinter(printer, jobType, payload);
-      printer.cut();
-      const buf = printer.buffer.flush();
+    await new Promise((resolve, reject) => {
       adapter.write(buf, (writeErr) => {
         adapter.close(() => {
           if (writeErr) reject(writeErr);
           else resolve();
         });
       });
-    } catch (err) {
-      adapter.close(() => reject(err));
+    });
+    return;
+  } catch (webUsbErr) {
+    // On Windows with standard usbprint.sys driver, write raw ESC/POS directly via CreateFileW (no Zadig needed)
+    if (IS_WINDOWS && fs.existsSync(WIN_USBPRINT_SCRIPT)) {
+      await writeViaWindowsUsbPrint(buf);
+      return;
     }
-  });
+    throw webUsbErr;
+  }
 }
 
 async function runCliOnly() {
