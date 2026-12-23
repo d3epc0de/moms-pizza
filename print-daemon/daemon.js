@@ -94,7 +94,12 @@ async function listUsbDevices() {
   }
   devices.forEach((d, idx) => {
     const printerTag = isPrinterDevice(d) ? ' [IMPRESORA]' : '';
-    const name = [d.manufacturerName, d.productName].filter(Boolean).join(' ') || 'Sin nombre';
+    let name = 'Sin nombre';
+    try {
+      name = [d.manufacturerName, d.productName].filter(Boolean).join(' ') || 'Sin nombre';
+    } catch {
+      name = '(nombre no disponible - driver Windows)';
+    }
     console.log(`  ${idx + 1}. VID=${formatHex(d.vendorId)} PID=${formatHex(d.productId)} | ${name}${printerTag}`);
   });
   console.log('\nCopia PRINTER_VID y PRINTER_PID en print-daemon/.env si deseas fijar un dispositivo especifico.\n');
