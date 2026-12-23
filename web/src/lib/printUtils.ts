@@ -1,7 +1,10 @@
 import { formatPrice } from "./utils";
 import { format } from "date-fns";
 import { es } from "date-fns/locale";
+import { toast } from "sonner";
 import { CartItem } from "./store/cartStore";
+import { useBusinessStore } from "./store/businessStore";
+import { useSyncStore } from "./store/syncStore";
 import { supabase, isMock } from "./supabase";
 
 export interface PrintOrder {
@@ -91,25 +94,56 @@ function executePrint(htmlContent: string) {
 
 async function sendToPrintQueue(jobType: 'kitchen_ticket' | 'customer_receipt', payload: any) {
   if (typeof window === 'undefined') return;
-  if (!isMock) {
-    try {
-      const { error } = await supabase.from('print_jobs').insert({
-        job_type: jobType,
-        payload,
-        status: 'pending'
+
+  if (isMock) {
+    console.warn(`[print_jobs ${jobType}] Supabase no está configurado (modo mock).`);
+    toast.warning("Supabase no configurado", {
+      description: "No se pudo enviar el ticket a la cola del print-daemon."
+    });
+    return;
+  }
+
+  if (!navigator.onLine) {
+    useSyncStore.getState().enqueueJob({
+      id: crypto.randomUUID(),
+      job_type: jobType,
+      payload,
+      timestamp: Date.now(),
+    });
+    toast.info("Sin conexión: ticket en cola", {
+      description: "Se enviará a la impresora cuando vuelva internet."
+    });
+    return;
+  }
+
+  try {
+    const { error } = await supabase.from('print_jobs').insert({
+      job_type: jobType,
+      payload,
+      status: 'pending'
+    });
+    if (error) {
+      console.error(`[Error print_jobs ${jobType}]:`, error);
+      toast.error("Error enviando a imprimir", {
+        description: error.message
       });
-      if (error) {
-        console.error(`[Error print_jobs ${jobType}]:`, error);
-      }
-    } catch (e) {
-      console.error("Exception in sendToPrintQueue:", e);
     }
+  } catch (e: any) {
+    console.error("Exception in sendToPrintQueue:", e);
+    useSyncStore.getState().enqueueJob({
+      id: crypto.randomUUID(),
+      job_type: jobType,
+      payload,
+      timestamp: Date.now(),
+    });
+    toast.warning("Fallo de red: ticket guardado en cola local");
   }
 }
 
 export function printKitchenTicket(order: PrintOrder) {
   const formattedDate = format(new Date(order.date), "dd/MMM/yy hh:mm a", { locale: es });
   const typeText = order.serviceType === "to_go" ? "DOMICILIO" : "LOCAL";
+  const businessConfig = useBusinessStore.getState();
 
   const itemsHtml = order.items.map(item => `
     <div class="bold text-lg" style="margin-top: 10px; border-bottom: 1px solid #ddd; padding-bottom: 4px;">
@@ -143,13 +177,18 @@ export function printKitchenTicket(order: PrintOrder) {
     <div class="center mb-2">Fin de comanda</div>
   `;
 
-  executePrint(html);
+  if (businessConfig.printMode === 'browser') {
+    executePrint(html);
+    return;
+  }
 
-  sendToPrintQueue('kitchen_ticket', {
+  void sendToPrintQueue('kitchen_ticket', {
     order_number: order.orderNumber,
     table_number: order.customerInfo,
     waiter_name: order.waiterName,
     service_type: order.serviceType,
+    order_date: formattedDate,
+    business_name: businessConfig.businessName,
     items: order.items.map(item => ({
       name: item.name,
       quantity: item.quantity,
@@ -163,6 +202,7 @@ export function printKitchenTicket(order: PrintOrder) {
 export function printCustomerReceipt(order: PrintOrder) {
   const formattedDate = format(new Date(order.date), "dd/MMM/yy hh:mm a", { locale: es });
   const typeText = order.serviceType === "to_go" ? "DOMICILIO" : "LOCAL";
+  const businessConfig = useBusinessStore.getState();
 
   const paymentMethodNames: Record<string, string> = {
     'cash': 'Efectivo', 'nequi': 'Nequi', 'card': 'Tarjeta', 'transfer': 'Transferencia'
@@ -234,14 +274,23 @@ export function printCustomerReceipt(order: PrintOrder) {
     <div class="center bold mt-2" style="font-size: 16px;">¡Gracias por su compra!</div>
   `;
 
-  executePrint(html);
+  if (businessConfig.printMode === 'browser') {
+    executePrint(html);
+    return;
+  }
 
-  sendToPrintQueue('customer_receipt', {
+  void sendToPrintQueue('customer_receipt', {
     order_number: order.orderNumber,
     table_number: order.customerInfo,
     service_type: order.serviceType,
     waiter_name: order.waiterName,
     order_date: formattedDate,
+    business_name: businessConfig.businessName,
+    subtitle: businessConfig.subtitle,
+    tax_rate: businessConfig.taxRate,
+    tax_label: businessConfig.taxLabel,
+    show_tax: businessConfig.showTaxOnScreen,
+    receipt_footer: businessConfig.receiptFooter,
     payment_method: order.paymentMethod,
     total_amount: order.totalAmount,
     amount_received: order.amountReceived,

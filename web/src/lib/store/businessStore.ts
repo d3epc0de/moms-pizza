@@ -20,6 +20,7 @@ export interface BusinessConfig {
   showTaxOnScreen: boolean;
   tables: TableConfig[];
   receiptFooter: string;
+  printMode: 'daemon' | 'browser';
   themeColor: string;
 }
 
@@ -51,6 +52,7 @@ const DEFAULT_CONFIG: BusinessConfig = {
     { id: "t_mesa4", name: "Mesa 4", capacity: 4, active: true },
   ],
   receiptFooter: "¡Gracias por visitarnos! — Mom's Pizza",
+  printMode: 'daemon',
   themeColor: "#3b82f6",
 };
 

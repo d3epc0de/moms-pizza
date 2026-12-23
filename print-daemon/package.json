@@ -2,8 +2,12 @@
   "name": "print-daemon",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "daemon.js",
   "scripts": {
+    "start": "node daemon.js",
+    "list-usb": "node daemon.js --list-usb",
+    "test-print": "node daemon.js --test-print",
+    "flush-pending": "node daemon.js --flush-pending",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

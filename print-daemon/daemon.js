@@ -1,180 +1,540 @@
-require('dotenv').config();
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { createClient } = require('@supabase/supabase-js');
 const escpos = require('escpos');
-// Instalar escpos-usb adapter
-escpos.USB = require('escpos-usb');
+const { usb } = require('usb');
+
+const ARGS = new Set(process.argv.slice(2));
+const LIST_USB_ONLY = ARGS.has('--list-usb');
+const TEST_PRINT_ONLY = ARGS.has('--test-print');
+const FLUSH_PENDING = ARGS.has('--flush-pending');
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const PRINTER_VID = process.env.PRINTER_VID;
 const PRINTER_PID = process.env.PRINTER_PID;
+const LINE_WIDTH = parseInt(process.env.PRINTER_WIDTH || '32', 10) || 32; // 32 chars = 58mm
 
-if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-    console.error("Faltan credenciales de Supabase en el archivo .env");
-    process.exit(1);
+const IFACE_CLASS_PRINTER = 0x07;
+
+const PAYMENT_METHOD_NAMES = {
+  cash: 'Efectivo',
+  nequi: 'Nequi',
+  card: 'Tarjeta',
+  transfer: 'Transferencia',
+};
+
+function parseHexId(value) {
+  if (!value) return null;
+  const cleaned = value.trim().replace(/^0x/i, '');
+  const parsed = parseInt(cleaned, 16);
+  return Number.isNaN(parsed) ? null : parsed;
 }
 
-// Inicializamos el cliente de Supabase
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-
-// Inicializar la Impresora USB leyendo el VendorId (VID) y ProductId (PID) desde .env
-let device;
-try {
-    if (PRINTER_VID && PRINTER_PID) {
-        console.log(`[Impresora] Conectando al dispositivo USB con VID: ${PRINTER_VID} y PID: ${PRINTER_PID}`);
-        device = new escpos.USB(parseInt(PRINTER_VID, 16), parseInt(PRINTER_PID, 16));
-    } else {
-        console.log(`[Impresora] No se especificó VID/PID en .env. Intentando autodetectar la primera impresora USB...`);
-        device = new escpos.USB();
-    }
-} catch (error) {
-    console.error("[Error] No se encontró ninguna impresora conectada por USB.", error.message);
-    // Para entornos de desarrollo sin impresora, podemos seguir escuchando la DB.
-    // Solo fallará al intentar imprimir.
+function formatHex(num) {
+  return '0x' + Number(num || 0).toString(16).padStart(4, '0');
 }
 
-const printer = device ? new escpos.Printer(device) : null;
+function cleanText(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[¡¿]/g, '')
+    .replace(/[—–]/g, '-')
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'");
+}
 
-async function printJob(job) {
-    const { id, job_type, payload } = job;
-    
-    if (!device || !printer) {
-        console.error(`[Aviso] Ignorando trabajo ${id} porque no hay impresora configurada.`);
-        await updateJobStatus(id, 'failed', 'No printer connected');
-        return;
+function formatCOP(amount) {
+  const rounded = Math.round(Number(amount) || 0);
+  const abs = Math.abs(rounded).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return rounded < 0 ? `-$${abs}` : `$${abs}`;
+}
+
+function divider(char = '-') {
+  return char.repeat(LINE_WIDTH);
+}
+
+function formatPair(left, right) {
+  const l = cleanText(left);
+  const r = cleanText(right);
+  const space = LINE_WIDTH - l.length - r.length;
+  if (space >= 1) {
+    return l + ' '.repeat(space) + r;
+  }
+  const maxLeft = Math.max(4, LINE_WIDTH - r.length - 1);
+  return l.slice(0, maxLeft) + ' ' + r;
+}
+
+function isPrinterDevice(device) {
+  try {
+    const configs = device.configurations || [];
+    for (const cfg of configs) {
+      for (const iface of cfg.interfaces || []) {
+        for (const alt of iface.alternates || []) {
+          if (alt.interfaceClass === IFACE_CLASS_PRINTER) {
+            return true;
+          }
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+async function listUsbDevices() {
+  const devices = await usb.getDevices();
+  console.log(`\nDispositivos USB detectados: ${devices.length}`);
+  if (devices.length === 0) {
+    console.log('  (Ninguno. Verifica cable USB, driver WinUSB/Zadig en Windows o permisos udev en Linux/Raspberry Pi.)');
+    return;
+  }
+  devices.forEach((d, idx) => {
+    const printerTag = isPrinterDevice(d) ? ' [IMPRESORA]' : '';
+    const name = [d.manufacturerName, d.productName].filter(Boolean).join(' ') || 'Sin nombre';
+    console.log(`  ${idx + 1}. VID=${formatHex(d.vendorId)} PID=${formatHex(d.productId)} | ${name}${printerTag}`);
+  });
+  console.log('\nCopia PRINTER_VID y PRINTER_PID en print-daemon/.env si deseas fijar un dispositivo especifico.\n');
+}
+
+async function findPrinterDevice() {
+  const vid = parseHexId(PRINTER_VID);
+  const pid = parseHexId(PRINTER_PID);
+
+  if (vid !== null && pid !== null) {
+    const device = await usb.findDeviceByIds(vid, pid);
+    if (!device) {
+      throw new Error(`No se encontro impresora USB con VID=${formatHex(vid)} PID=${formatHex(pid)}`);
+    }
+    return device;
+  }
+
+  const devices = await usb.getDevices();
+  const printerDevice = devices.find(isPrinterDevice);
+  if (printerDevice) {
+    return printerDevice;
+  }
+
+  throw new Error(
+    `No se detecto ninguna impresora USB (clase 0x07). Dispositivos vistos: ${devices.length}. ` +
+    'Ejecuta "npm run list-usb" y configura PRINTER_VID / PRINTER_PID en .env.'
+  );
+}
+
+class WebUSBPrinterAdapter {
+  constructor(device) {
+    this.device = device;
+    this.endpointNumber = null;
+    this.interfaceNumber = null;
+  }
+
+  async openAsync() {
+    await this.device.open();
+
+    if (!this.device.configuration && this.device.configurations && this.device.configurations.length > 0) {
+      await this.device.selectConfiguration(this.device.configurations[0].configurationValue);
     }
 
-    device.open(async function(error){
-        if (error) {
-            console.error(`[Error] No se pudo conectar a la impresora (Job ${id}):`, error);
-            await updateJobStatus(id, 'failed', error.message);
+    const interfaces = (this.device.configuration && this.device.configuration.interfaces) || [];
+    let selectedIface = null;
+    let selectedAlt = null;
+
+    // Prefer USB Printer Class (0x07) with an OUT endpoint
+    for (const iface of interfaces) {
+      for (const alt of iface.alternates || []) {
+        const outEp = (alt.endpoints || []).find((ep) => ep.direction === 'out');
+        if (outEp && alt.interfaceClass === IFACE_CLASS_PRINTER) {
+          selectedIface = iface;
+          selectedAlt = alt;
+          this.endpointNumber = outEp.endpointNumber;
+          break;
+        }
+      }
+      if (selectedIface) break;
+    }
+
+    // Fallback: any interface with an OUT endpoint (for printers using vendor-specific class 0xFF)
+    if (!selectedIface) {
+      for (const iface of interfaces) {
+        for (const alt of iface.alternates || []) {
+          const outEp = (alt.endpoints || []).find((ep) => ep.direction === 'out');
+          if (outEp) {
+            selectedIface = iface;
+            selectedAlt = alt;
+            this.endpointNumber = outEp.endpointNumber;
+            break;
+          }
+        }
+        if (selectedIface) break;
+      }
+    }
+
+    if (!selectedIface || this.endpointNumber === null) {
+      await this.device.close().catch(() => {});
+      throw new Error('No se encontro interfaz/endpoint de salida (OUT) en la impresora USB');
+    }
+
+    this.interfaceNumber = selectedIface.interfaceNumber;
+    await this.device.claimInterface(this.interfaceNumber);
+    if (selectedAlt && selectedAlt.alternateSetting !== undefined && selectedIface.alternate.alternateSetting !== selectedAlt.alternateSetting) {
+      await this.device.selectAlternateInterface(this.interfaceNumber, selectedAlt.alternateSetting).catch(() => {});
+    }
+  }
+
+  write(data, callback) {
+    const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    this.device
+      .transferOut(this.endpointNumber, buffer)
+      .then((res) => {
+        if (res && res.status && res.status !== 'ok') {
+          callback && callback(new Error(`USB transferOut status: ${res.status}`));
+          return;
+        }
+        callback && callback(null);
+      })
+      .catch((err) => {
+        callback && callback(err);
+      });
+  }
+
+  close(callback) {
+    const cleanup = async () => {
+      try {
+        if (this.interfaceNumber !== null) {
+          await this.device.releaseInterface(this.interfaceNumber).catch(() => {});
+        }
+      } finally {
+        await this.device.close().catch(() => {});
+      }
+    };
+    cleanup()
+      .then(() => callback && callback(null))
+      .catch((err) => callback && callback(err));
+  }
+}
+
+function renderJobToPrinter(printer, jobType, payload) {
+  const safePayload = payload || {};
+  const items = Array.isArray(safePayload.items) ? safePayload.items : [];
+  const orderNumber = (safePayload.order_number ?? '').toString().padStart(3, '0');
+  const typeText = safePayload.service_type === 'to_go' ? 'DOMICILIO' : 'LOCAL';
+  const customerInfo = cleanText(safePayload.table_number || safePayload.customer_info || 'N/A');
+  const waiterName = cleanText(safePayload.waiter_name || '');
+  const orderDate = cleanText(safePayload.order_date || new Date().toLocaleString('es-CO'));
+
+  printer.font('a').align('ct').style('b');
+
+  if (jobType === 'kitchen_ticket') {
+    printer
+      .size(1, 1)
+      .text('COMANDA COCINA')
+      .text(`[ ${typeText} ]`)
+      .style('normal')
+      .align('lt')
+      .text(`Orden: #${orderNumber}`)
+      .text(`Cliente/Mesa: ${customerInfo}`)
+      .text(`Mesero: ${waiterName}`)
+      .text(`Fecha: ${orderDate}`)
+      .text(divider('-'));
+
+    items.forEach((item) => {
+      const qty = Number(item.quantity) || 1;
+      printer.style('b').text(`${qty}x ${cleanText(item.name)}`);
+
+      if (Array.isArray(item.modifiers)) {
+        item.modifiers.forEach((mod) => {
+          const modName = typeof mod === 'string' ? mod : mod.name;
+          if (modName) {
+            printer.style('normal').text(`  - ${cleanText(modName)}`);
+          }
+        });
+      }
+      if (item.notes) {
+        printer.style('normal').text(`  Nota: ${cleanText(item.notes)}`);
+      }
+    });
+
+    printer
+      .text(divider('-'))
+      .align('ct')
+      .style('normal')
+      .text('Fin de comanda')
+      .feed(2);
+    return;
+  }
+
+  if (jobType === 'customer_receipt') {
+    const businessName = cleanText(safePayload.business_name || "Mom's Pizza");
+    const subtitle = cleanText(safePayload.subtitle || 'Recibo de Consumo');
+    const receiptFooter = cleanText(safePayload.receipt_footer || 'Gracias por su compra!');
+    const taxRate = safePayload.tax_rate !== undefined ? Number(safePayload.tax_rate) : 0;
+    const taxLabel = cleanText(safePayload.tax_label || 'Impuesto');
+    const showTax = safePayload.show_tax === true && taxRate > 0;
+    const discount = Number(safePayload.discount) || 0;
+    const paymentMethodRaw = safePayload.payment_method || 'cash';
+    const paymentMethod = cleanText(PAYMENT_METHOD_NAMES[paymentMethodRaw] || paymentMethodRaw);
+
+    printer
+      .size(1, 1)
+      .text(businessName.toUpperCase())
+      .style('normal')
+      .text(subtitle)
+      .text(divider('-'))
+      .align('lt')
+      .text(`Orden: #${orderNumber}`)
+      .text(`Tipo: ${typeText}`)
+      .text(`Cliente/Mesa: ${customerInfo}`)
+      .text(`Cajero: ${waiterName}`)
+      .text(`Fecha: ${orderDate}`)
+      .text(divider('-'))
+      .style('b')
+      .text(formatPair('DESCRIPCION', 'TOTAL'))
+      .style('normal');
+
+    let calculatedSubtotal = 0;
+
+    items.forEach((item) => {
+      const qty = Number(item.quantity) || 1;
+      const unitPrice = Number(item.unit_price) || 0;
+      const baseTotal = qty * unitPrice;
+      calculatedSubtotal += baseTotal;
+
+      printer.text(formatPair(`${qty}x ${item.name}`, formatCOP(baseTotal)));
+
+      if (Array.isArray(item.modifiers)) {
+        item.modifiers.forEach((mod) => {
+          if (typeof mod === 'string') {
+            printer.text(`  - ${cleanText(mod)}`);
             return;
-        }
+          }
+          const modPrice = Number(mod.price) || 0;
+          if (modPrice > 0) {
+            const modTotal = modPrice * qty;
+            calculatedSubtotal += modTotal;
+            printer.text(formatPair(`  - ${mod.name}`, formatCOP(modTotal)));
+          } else if (mod.name) {
+            printer.text(`  - ${cleanText(mod.name)}`);
+          }
+        });
+      }
+    });
 
-        try {
-            printer.font('a').align('ct').style('b');
-            
-            if (job_type === 'kitchen_ticket') {
-                // TICKET KDS (COCINA)
-                printer
-                    .size(2, 2).text('TICKET COCINA')
-                    .size(1, 1).text(`Mesa: ${payload.table_number} | Mesero: ${payload.waiter_name}`)
-                    .text('--------------------------------');
-                
-                payload.items.forEach(item => {
-                    printer.align('lt').style('b').text(`${item.quantity}x ${item.name}`);
-                    
-                    if (item.modifiers && item.modifiers.length > 0) {
-                        item.modifiers.forEach(mod => {
-                            // Imprimir modificadores en negrita y tabulados
-                            printer.style('b').text(`   + ${mod.name}`); 
-                        });
-                    }
-                    if (item.notes) {
-                        printer.style('normal').text(`   Nota: ${item.notes}`);
-                    }
-                });
-                
-                printer.feed(2); // Alimentar papel adicional para cortar fácil
-                
-            } else if (job_type === 'customer_receipt') {
-                // RECIBO DEL CLIENTE (CAJA)
-                // Use business config from payload or defaults
-                const businessName = payload.business_name || "Mom's Pizza";
-                const taxRate = payload.tax_rate !== undefined ? payload.tax_rate : 8; // 8% impoconsumo Colombia
-                const receiptFooter = payload.receipt_footer || '¡Gracias por visitarnos!';
-                const orderDate = payload.order_date || new Date().toLocaleString();
-                
-                printer
-                    .size(2, 2).text(businessName)
-                    .size(1, 1).style('normal').text('Recibo de Consumo')
-                    .text(`${payload.service_type === 'to_go' ? 'Para Llevar' : 'Mesa'}: ${payload.table_number}`)
-                    .text(`Orden: #${(payload.order_number || '').toString().padStart(3, '0')}`)
-                    .text(`Fecha: ${orderDate}`)
-                    .text(`Mesero: ${payload.waiter_name || ''}`)
-                    .text('--------------------------------');
-                
-                let subtotal = 0;
-                printer.align('lt');
-                
-                payload.items.forEach(item => {
-                    const itemTotal = item.quantity * item.unit_price;
-                    subtotal += itemTotal;
-                    printer.text(`${item.quantity}x ${item.name} ... $${itemTotal.toFixed(2)}`);
-                    
-                    if (item.modifiers) {
-                        item.modifiers.forEach(mod => {
-                            if (mod.price > 0) {
-                                subtotal += mod.price * item.quantity;
-                                printer.text(`   + ${mod.name} ... $${(mod.price * item.quantity).toFixed(2)}`);
-                            }
-                        });
-                    }
-                });
-                
-                // Configurable tax rate (0 = tax included in price)
-                const tax = taxRate > 0 ? subtotal * (taxRate / 100) : 0;
-                const total = subtotal + tax;
+    const netSubtotal = Math.max(0, calculatedSubtotal - discount);
+    const computedTax = showTax ? Math.round(netSubtotal * (taxRate / 100)) : 0;
+    const hasExplicitTotal = safePayload.total_amount !== undefined && safePayload.total_amount !== null;
+    const total = hasExplicitTotal ? Number(safePayload.total_amount) : netSubtotal + computedTax;
 
-                printer.text('--------------------------------')
-                       .align('rt')
-                       .style('normal').text(`Subtotal: $${subtotal.toFixed(2)}`);
-                
-                if (taxRate > 0) {
-                    printer.text(`Impuesto (${taxRate}%): $${tax.toFixed(2)}`);
-                }
-                
-                printer.style('b').size(1, 1).text(`TOTAL: $${total.toFixed(2)}`)
-                       .text(`Método de Pago: ${payload.payment_method || 'Efectivo'}`)
-                       .style('normal').text('--------------------------------')
-                       .align('ct').text(receiptFooter)
-                       .feed(2);
-            }
+    printer.text(divider('-'));
 
-            printer.cut().close();
-            console.log(`[Éxito] Trabajo ${id} completado.`);
-            await updateJobStatus(id, 'printed');
-            
-        } catch (err) {
-            console.error(`[Error] Falló el proceso de impresión (Job ${id}):`, err);
-            await updateJobStatus(id, 'failed', err.message);
-        }
+    if (discount > 0) {
+      printer.text(formatPair('Descuento:', `-${formatCOP(discount)}`));
+    }
+    if (showTax) {
+      printer.text(formatPair('Subtotal:', formatCOP(netSubtotal)));
+      printer.text(formatPair(`${taxLabel} (${taxRate}%):`, formatCOP(computedTax)));
+    }
+
+    printer
+      .style('b')
+      .text(formatPair('TOTAL A PAGAR:', formatCOP(total)))
+      .style('normal')
+      .text(divider('-'))
+      .text(formatPair('Medio de pago:', paymentMethod));
+
+    if (safePayload.amount_received !== undefined && safePayload.amount_received !== null) {
+      printer.text(formatPair('Recibido:', formatCOP(safePayload.amount_received)));
+    }
+    if (safePayload.change_given !== undefined && safePayload.change_given !== null) {
+      printer.text(formatPair('Cambio:', formatCOP(safePayload.change_given)));
+    }
+
+    printer
+      .text(divider('-'))
+      .align('ct')
+      .style('b')
+      .text(receiptFooter)
+      .style('normal')
+      .feed(2);
+    return;
+  }
+
+  throw new Error(`Tipo de trabajo no soportado: ${jobType}`);
+}
+
+async function sendToUsbPrinter(jobType, payload) {
+  const device = await findPrinterDevice();
+  const adapter = new WebUSBPrinterAdapter(device);
+  await adapter.openAsync();
+
+  const printer = new escpos.Printer(adapter, { width: LINE_WIDTH });
+
+  await new Promise((resolve, reject) => {
+    try {
+      renderJobToPrinter(printer, jobType, payload);
+      printer.cut();
+      const buf = printer.buffer.flush();
+      adapter.write(buf, (writeErr) => {
+        adapter.close(() => {
+          if (writeErr) reject(writeErr);
+          else resolve();
+        });
+      });
+    } catch (err) {
+      adapter.close(() => reject(err));
+    }
+  });
+}
+
+async function runCliOnly() {
+  if (LIST_USB_ONLY) {
+    await listUsbDevices();
+    return true;
+  }
+
+  if (TEST_PRINT_ONLY) {
+    console.log('[Prueba] Enviando ticket de prueba a la impresora USB...');
+    await sendToUsbPrinter('kitchen_ticket', {
+      order_number: 999,
+      service_type: 'here',
+      table_number: 'PRUEBA USB',
+      waiter_name: 'Print Daemon',
+      order_date: new Date().toLocaleString('es-CO'),
+      items: [
+        {
+          name: 'Ticket de Prueba 58mm',
+          quantity: 1,
+          modifiers: [{ name: 'Conexion USB OK' }],
+          notes: 'Mom\'s Pizza POS listo para imprimir',
+        },
+      ],
+    });
+    console.log('[Prueba] Ticket enviado correctamente.');
+    return true;
+  }
+
+  return false;
+}
+
+async function main() {
+  if (await runCliOnly()) {
+    return;
+  }
+
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || SUPABASE_URL.includes('your-project-id')) {
+    console.error('[Error] Configura SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY reales en print-daemon/.env');
+    process.exit(1);
+  }
+
+  const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+
+  // Sequential queue lock so simultaneous jobs (e.g. kitchen_ticket + customer_receipt) never collide on USB
+  const jobQueue = [];
+  const seenJobIds = new Set();
+  let isProcessing = false;
+
+  async function updateJobStatus(jobId, status, errorMsg = null) {
+    try {
+      const { error } = await supabase
+        .from('print_jobs')
+        .update({
+          status,
+          printed_at: status === 'printed' ? new Date().toISOString() : null,
+          error_message: errorMsg,
+        })
+        .eq('id', jobId);
+      if (error) {
+        console.error(`[Error] Update en Supabase fallo para ${jobId}:`, error.message);
+      }
+    } catch (e) {
+      console.error(`[Error] Excepcion actualizando ${jobId}:`, e.message);
+    }
+  }
+
+  async function processQueue() {
+    if (isProcessing) return;
+    isProcessing = true;
+
+    while (jobQueue.length > 0) {
+      const job = jobQueue.shift();
+      console.log(`\n[Imprimiendo] ID: ${job.id} | Tipo: ${job.job_type}`);
+      try {
+        await sendToUsbPrinter(job.job_type, job.payload);
+        console.log(`[Exito] Trabajo ${job.id} impreso.`);
+        await updateJobStatus(job.id, 'printed');
+      } catch (err) {
+        console.error(`[Error] Fallo impresion (Job ${job.id}):`, err.message);
+        await updateJobStatus(job.id, 'failed', err.message);
+      }
+    }
+
+    isProcessing = false;
+  }
+
+  function enqueueJob(job) {
+    if (!job || !job.id || seenJobIds.has(job.id)) return;
+    seenJobIds.add(job.id);
+    if (seenJobIds.size > 500) {
+      const oldest = seenJobIds.values().next().value;
+      seenJobIds.delete(oldest);
+    }
+    jobQueue.push(job);
+    processQueue();
+  }
+
+  console.log("Iniciando Mom's Pizza Print Daemon (USB silencioso)...");
+  console.log(`Ancho configurado: ${LINE_WIDTH} caracteres | VID=${PRINTER_VID || 'auto'} PID=${PRINTER_PID || 'auto'}`);
+
+  // Check printer presence on startup (warning only; keeps listening if printer is turned on later)
+  try {
+    const dev = await findPrinterDevice();
+    console.log(`[Impresora] Detectada: VID=${formatHex(dev.vendorId)} PID=${formatHex(dev.productId)}`);
+  } catch (err) {
+    console.warn(`[Aviso] ${err.message}`);
+    console.warn('[Aviso] El daemon seguira escuchando y reintentara al llegar cada trabajo.');
+  }
+
+  // Check existing pending jobs
+  const { data: pendingJobs, error: pendingErr } = await supabase
+    .from('print_jobs')
+    .select('*')
+    .eq('status', 'pending')
+    .order('created_at', { ascending: true });
+
+  if (pendingErr) {
+    console.error('[Error] No se pudieron consultar trabajos pendientes:', pendingErr.message);
+  } else if (pendingJobs && pendingJobs.length > 0) {
+    if (FLUSH_PENDING) {
+      console.log(`[Cola] Procesando ${pendingJobs.length} trabajo(s) pendiente(s) previo(s)...`);
+      pendingJobs.forEach(enqueueJob);
+    } else {
+      console.log(
+        `[Aviso] Hay ${pendingJobs.length} trabajo(s) pendiente(s) anteriores. ` +
+        'Para imprimirlos usa: npm run flush-pending'
+      );
+    }
+  }
+
+  supabase
+    .channel('public:print_jobs')
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'print_jobs' }, (payload) => {
+      const newJob = payload.new;
+      if (newJob && newJob.status === 'pending') {
+        enqueueJob(newJob);
+      }
+    })
+    .subscribe((status, err) => {
+      if (status === 'SUBSCRIBED') {
+        console.log('[Realtime] Conectado exitosamente a print_jobs. Esperando comandas...');
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        console.error(`[Realtime] Estado: ${status}`, err ? err.message : '');
+      }
     });
 }
 
-async function updateJobStatus(jobId, status, errorMsg = null) {
-    try {
-        await supabase
-            .from('print_jobs')
-            .update({ 
-                status: status, 
-                printed_at: status === 'printed' ? new Date().toISOString() : null,
-                error_message: errorMsg 
-            })
-            .eq('id', jobId);
-    } catch(e) {
-         console.error(`[Error] Update a Supabase falló para trabajo ${jobId}:`, e.message);
-    }
-}
-
-function startDaemon() {
-    console.log("Iniciando Print Daemon... escuchando cola de impresión en Supabase");
-    
-    // Configuración de Supabase Realtime
-    supabase
-        .channel('public:print_jobs')
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'print_jobs' }, payload => {
-            const newJob = payload.new;
-            if (newJob.status === 'pending') {
-                console.log(`\n[Nuevo Trabajo] ID: ${newJob.id} | Tipo: ${newJob.job_type}`);
-                printJob(newJob);
-            }
-        })
-        .subscribe((status) => {
-            if(status === 'SUBSCRIBED') {
-                console.log("Conectado exitosamente a eventos de base de datos.");
-            }
-        });
-}
-
-startDaemon();
+main().catch((err) => {
+  console.error('[Fatal]', err.message);
+  process.exit(1);
+});

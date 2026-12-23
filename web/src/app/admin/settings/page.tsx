@@ -12,7 +12,7 @@ import AdminNav from "@/components/admin/AdminNav";
 
 export default function Settings() {
   const router = useRouter();
-  const { businessName, subtitle, taxRate, receiptFooter, tables, updateConfig, addTable, removeTable, updateTable } = useBusinessStore();
+  const { businessName, subtitle, taxRate, receiptFooter, printMode, tables, updateConfig, addTable, removeTable, updateTable } = useBusinessStore();
   const { currentEmployee, logout } = useEmployeeStore();
   const { log: auditLog } = useAuditStore();
   
@@ -21,6 +21,7 @@ export default function Settings() {
   const [formSubtitle, setFormSubtitle] = useState(subtitle);
   const [formTaxRate, setFormTaxRate] = useState(taxRate.toString());
   const [formFooter, setFormFooter] = useState(receiptFooter);
+  const [formPrintMode, setFormPrintMode] = useState<'daemon' | 'browser'>(printMode || 'daemon');
   
   // Local state for tables
   const [newTableName, setNewTableName] = useState("");
@@ -32,6 +33,7 @@ export default function Settings() {
       subtitle: formSubtitle,
       taxRate: parseFloat(formTaxRate) || 0,
       receiptFooter: formFooter,
+      printMode: formPrintMode,
     });
     
     toast.success("Configuración guardada", { description: "Los cambios se aplicarán en todo el sistema." });
@@ -150,6 +152,19 @@ export default function Settings() {
                 className="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all resize-none"
                 placeholder="¡Gracias por visitarnos!"
               />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-slate-300 mb-2">Modo de Impresión</label>
+              <select
+                value={formPrintMode}
+                onChange={(e) => setFormPrintMode(e.target.value as 'daemon' | 'browser')}
+                className="w-full bg-slate-900 border border-slate-600 rounded-xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 transition-all"
+              >
+                <option value="daemon">Cola silenciosa USB (print-daemon)</option>
+                <option value="browser">Diálogo del navegador (PDF / impresora local)</option>
+              </select>
+              <p className="text-xs text-slate-500 mt-1">Usa &ldquo;Cola silenciosa USB&rdquo; para imprimir sin diálogo desde cualquier dispositivo hacia el PC con print-daemon.</p>
             </div>
 
             <button
